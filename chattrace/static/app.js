@@ -535,7 +535,7 @@ async function refreshSummaryPreview() {
   }
 }
 
-state.historyScope = 'all';
+state.historyScope = 'conversation';
 
 // "今天" / "昨天" / "10月5日" for the day a summary was generated.
 function generatedDay(iso) {
