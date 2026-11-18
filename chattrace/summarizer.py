@@ -34,6 +34,7 @@ logger = logging.getLogger("chattrace.summarizer")
 PROMPT_DIR = Path(__file__).with_name("prompts")
 EXTRACTION_PROMPT_VERSION = "wechat-topic-extraction-v3"
 MERGE_PROMPT_VERSION = "wechat-topic-merge-v3"
+MERGE_SUMMARIES_PROMPT_VERSION = "wechat-summary-merge-v1"
 
 # Same tiers as zoom-chat-kb-hub so both tools behave alike with one key.
 MODEL_TIERS = {"low": "gpt-5-mini", "mid": "gpt-5.6-luna", "high": "gpt-5.6-terra"}
@@ -48,6 +49,7 @@ WINDOW_MAX_CHARS = 20_000
 MESSAGE_MAX_CHARS = 2_000
 MAX_PARALLEL_WINDOWS = 4
 MAX_RANGE_MESSAGES = 6_000
+MAX_MERGE_TOPICS = 200
 
 TopicStatus = Literal["resolved", "ongoing", "inconclusive"]
 
@@ -421,11 +423,18 @@ class TopicSummarizer:
             overview = results[0][1].overview if len(results) == 1 else ""
             return overview, sorted(drafts, key=lambda d: d["first_at"])
 
+        return self._merge_drafts(llm, drafts, tokens, "topic_merge.md")
+
+    @staticmethod
+    def _merge_drafts(llm, drafts, tokens, prompt_file: str, extra=None) -> tuple[str, list[dict[str, Any]]]:
+        """One merge call over ``drafts``. Invalid or reused member ids are
+        ignored, sources are unioned, and drafts the model forgot are kept."""
         payload = {
             "topics": [
                 {
                     "id": index,
                     "first_message_time": datetime.fromtimestamp(draft["first_at"]).strftime("%Y-%m-%d %H:%M"),
+                    **(extra(draft) if extra else {}),
                     **{key: draft[key] for key in (
                         "title", "question", "discussion", "conclusions", "open_questions", "status", "participants"
                     )},
@@ -433,7 +442,7 @@ class TopicSummarizer:
                 for index, draft in enumerate(drafts)
             ]
         }
-        prompt = (PROMPT_DIR / "topic_merge.md").read_text(encoding="utf-8")
+        prompt = (PROMPT_DIR / prompt_file).read_text(encoding="utf-8")
         merged, usage = llm.parse(prompt, payload, MergeResult)
         tokens["input_tokens"] += usage["input_tokens"]
         tokens["output_tokens"] += usage["output_tokens"]
@@ -446,9 +455,110 @@ class TopicSummarizer:
                 continue
             used.update(members)
             item = topic.model_dump(exclude={"member_ids"})
-            item["source_ids"] = [s for i in members for s in drafts[i]["source_ids"]]
+            item["source_ids"] = list(dict.fromkeys(s for i in members for s in drafts[i]["source_ids"]))
             item["first_at"] = min(drafts[i]["first_at"] for i in members)
             final.append(item)
         # Never lose a topic the merge step forgot to place.
         final.extend(draft for index, draft in enumerate(drafts) if index not in used)
         return merged.overview, sorted(final, key=lambda d: d["first_at"])
+
+    # -- merging saved summaries ----------------------------------------------
+
+    def start_merge(
+        self, summary_ids: list[int], *, delete_sources: bool = False, wait: bool = False
+    ) -> int:
+        """Combine the topics of several saved summaries of one conversation
+        into a new summary. Only the saved topics are sent, not messages.
+        With ``delete_sources`` the source summaries are deleted, but only
+        after the merge has succeeded."""
+        ids = list(dict.fromkeys(int(i) for i in summary_ids))
+        if len(ids) < 2:
+            raise ValueError("请至少选择两份总结")
+        sources = []
+        for summary_id in ids:
+            summary = self.storage.get_topic_summary(summary_id)
+            if summary is None:
+                raise LookupError(f"总结 #{summary_id} 不存在")
+            if summary["status"] != "success":
+                raise ValueError("只能合并已完成的总结")
+            sources.append(summary)
+        if len({s["conversation_id"] for s in sources}) != 1:
+            raise ValueError("只能合并同一个会话的总结")
+        drafts = [d for d in self.storage.summary_topics_for_merge(ids) if d["source_ids"]]
+        if len(drafts) > MAX_MERGE_TOPICS:
+            raise ValueError(f"话题超过 {MAX_MERGE_TOPICS} 个，请少选几份总结")
+        ai = self.ai_settings()
+        if len(drafts) > 1 and not ai.configured:
+            raise ValueError("未配置 OpenAI API key（见 README「话题总结」一节）")
+
+        conversation_id = sources[0]["conversation_id"]
+        range_start = min(s["range_start"] for s in sources)
+        range_end = max(s["range_end"] for s in sources)
+        summary_id = self.storage.create_topic_summary(
+            conversation_id=conversation_id,
+            range_start=range_start,
+            range_end=range_end,
+            range_label=f"合并 {len(ids)} 份总结",
+            model=ai.model,
+            prompt_version=MERGE_SUMMARIES_PROMPT_VERSION,
+            message_count=self.storage.count_messages(conversation_id, range_start, range_end),
+            # Keep each source's range so the link text survives deleting the source.
+            merged_from=json.dumps([
+                {"id": s["id"], "range_start": s["range_start"], "range_end": s["range_end"]}
+                for s in sorted(sources, key=lambda s: (s["range_start"], s["range_end"], s["id"]))
+            ]),
+        )
+        ranges = {s["id"]: (s["range_start"], s["range_end"]) for s in sources}
+        cancel = threading.Event()
+        with self._lock:
+            self._cancel_events[summary_id] = cancel
+        args = (summary_id, ai, drafts, ranges, cancel, ids if delete_sources else [])
+        if wait:
+            self._run_merge(*args)
+        else:
+            threading.Thread(target=self._run_merge, args=args, daemon=True, name=f"chattrace-merge-{summary_id}").start()
+        return summary_id
+
+    def _run_merge(self, summary_id, ai, drafts, ranges, cancel, delete_after=()) -> None:
+        logger.info("合并总结 #%d 开始：%d 个话题，模型 %s", summary_id, len(drafts), ai.model)
+        tokens = {"input_tokens": 0, "output_tokens": 0}
+        try:
+            self.storage.update_topic_summary(summary_id, status="running")
+            if cancel.is_set():
+                raise SummaryCancelled()
+            overview = ""
+            topics = sorted(drafts, key=lambda d: d["first_at"])
+            if len(drafts) > 1:
+                def extra(draft):
+                    start, end = ranges[draft["summary_id"]]
+                    fmt = "%Y-%m-%d %H:%M"
+                    return {
+                        "last_message_time": datetime.fromtimestamp(draft["last_at"]).strftime(fmt),
+                        "from_summary_range": f"{datetime.fromtimestamp(start).strftime(fmt)} ~ "
+                                              f"{datetime.fromtimestamp(end).strftime(fmt)}",
+                    }
+                overview, topics = self._merge_drafts(
+                    self.llm_factory(ai), drafts, tokens, "topic_merge_summaries.md", extra
+                )
+            if cancel.is_set():
+                raise SummaryCancelled()
+            self.storage.save_summary_topics(summary_id, topics)
+            # Delete before reporting success, so a page that refreshes on
+            # success never still lists the sources.
+            for source_id in delete_after:
+                self.storage.delete_topic_summary(source_id)
+            self.storage.update_topic_summary(
+                summary_id, status="success", overview=overview, finished_at=utc_now(), **tokens
+            )
+            logger.info("合并总结 #%d 完成：%d 个话题，tokens %s，删除原总结 %s",
+                        summary_id, len(topics), tokens, list(delete_after))
+        except SummaryCancelled:
+            self.storage.update_topic_summary(summary_id, status="cancelled", finished_at=utc_now(), **tokens)
+        except Exception as exc:
+            logger.warning("合并总结 #%d 失败: %s", summary_id, type(exc).__name__)
+            self.storage.update_topic_summary(
+                summary_id, status="failed", error_message=str(exc)[:500], finished_at=utc_now(), **tokens
+            )
+        finally:
+            with self._lock:
+                self._cancel_events.pop(summary_id, None)

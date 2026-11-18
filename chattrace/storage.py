@@ -202,6 +202,9 @@ class Storage:
             self._ensure_column(conn, "conversations", "hidden", "INTEGER NOT NULL DEFAULT 0")
             # Why it is hidden: 'user', 'unnamed' (automatic), or 'kept' (user restored it).
             self._ensure_column(conn, "conversations", "hidden_reason", "TEXT")
+            # JSON list of source summary ids when a summary merges other summaries.
+            self._ensure_column(conn, "topic_summaries", "merged_from", "TEXT")
+            self._fill_merged_from_ranges(conn)
             auto_hidden = self._apply_unnamed_group_rule(conn, "1=1", ())
             if auto_hidden:
                 logger.info("已自动不跟踪 %d 个没有群名的群聊", auto_hidden)
@@ -220,6 +223,24 @@ class Storage:
                 (str(SCHEMA_VERSION),),
             )
             self.fts_enabled = self._ensure_fts(conn)
+
+    @staticmethod
+    def _fill_merged_from_ranges(conn: sqlite3.Connection) -> None:
+        # The first merges stored bare source ids. Store each source's range
+        # too, so the merged summary can still name them after they are deleted.
+        for row in conn.execute("SELECT id, merged_from FROM topic_summaries WHERE merged_from IS NOT NULL").fetchall():
+            sources = json.loads(row["merged_from"])
+            if not any(isinstance(item, int) for item in sources):
+                continue
+            filled = []
+            for item in sources:
+                if isinstance(item, int):
+                    found = conn.execute(
+                        "SELECT range_start, range_end FROM topic_summaries WHERE id=?", (item,)
+                    ).fetchone()
+                    item = {"id": item, "range_start": found[0], "range_end": found[1]} if found else {"id": item}
+                filled.append(item)
+            conn.execute("UPDATE topic_summaries SET merged_from=? WHERE id=?", (_json(filled), row["id"]))
 
     @staticmethod
     def _migrate_to_v2(conn: sqlite3.Connection) -> None:
@@ -719,6 +740,7 @@ class Storage:
     @staticmethod
     def _with_stale_flag(row: sqlite3.Row) -> dict[str, Any]:
         item = dict(row)
+        item["merged_from"] = json.loads(item["merged_from"]) if item.get("merged_from") else None
         # Messages were archived or repaired in the range after this summary ran.
         item["stale"] = item["status"] == "success" and item["current_message_count"] != item["message_count"]
         return item
@@ -758,6 +780,49 @@ class Storage:
             for topic in topics
         ]
         return summary
+
+    def summary_topics_for_merge(self, summary_ids: list[int]) -> list[dict[str, Any]]:
+        """Topics of the given summaries with their source message ids, oldest first."""
+        if not summary_ids:
+            return []
+        marks = ",".join("?" * len(summary_ids))
+        with self.connect() as conn:
+            topics = conn.execute(
+                f"SELECT * FROM summary_topics WHERE summary_id IN ({marks}) "
+                "ORDER BY first_message_at, summary_id, position",
+                summary_ids,
+            ).fetchall()
+            sources: dict[int, list[int]] = {}
+            for row in conn.execute(
+                f"SELECT s.topic_id, s.message_id FROM summary_topic_sources s "
+                f"JOIN summary_topics t ON t.id=s.topic_id WHERE t.summary_id IN ({marks}) "
+                "ORDER BY s.message_id",
+                summary_ids,
+            ):
+                sources.setdefault(row["topic_id"], []).append(row["message_id"])
+        return [
+            {
+                "summary_id": topic["summary_id"],
+                "title": topic["title"],
+                "question": topic["question"],
+                "discussion": json.loads(topic["discussion_json"]),
+                "conclusions": json.loads(topic["conclusions_json"]),
+                "open_questions": json.loads(topic["open_questions_json"]),
+                "participants": json.loads(topic["participants_json"]),
+                "status": topic["status"],
+                "first_at": topic["first_message_at"],
+                "last_at": topic["last_message_at"],
+                "source_ids": sources.get(topic["id"], []),
+            }
+            for topic in topics
+        ]
+
+    def count_messages(self, conversation_id: int, start_at: int, end_at: int) -> int:
+        with self.connect() as conn:
+            return int(conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE conversation_id=? AND source_created_at BETWEEN ? AND ?",
+                (conversation_id, start_at, end_at),
+            ).fetchone()[0])
 
     def topic_source_messages(self, topic_id: int) -> list[dict[str, Any]]:
         with self.connect() as conn:

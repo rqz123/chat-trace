@@ -101,7 +101,7 @@
           <p id="ai-note" class="muted small"></p>
         </div>
         <div class="summary-layout">
-          <div class="card summary-history"><div class="history-head"><h3>历史总结</h3><div id="history-scope" class="seg"><button class="active" data-scope="conversation">本会话</button><button data-scope="all">全部会话</button></div></div><p class="muted small history-note">按生成时间排列，保存到你删除为止。</p><ul id="summary-history"></ul></div>
+          <div class="card summary-history"><div class="history-head"><h3>历史总结</h3><div id="history-scope" class="seg"><button class="active" data-scope="conversation">本会话</button><button data-scope="all">全部会话</button></div></div><p class="muted small history-note">按生成时间排列，保存到你删除为止。</p><div class="merge-bar"><button class="quiet" id="merge-start" title="把同一会话的几份总结合并成一份，相同的事情合成一个话题">合并总结…</button><span id="merge-actions" hidden><button id="merge-go" class="primary" disabled>合并所选（0）</button><button class="quiet" id="merge-cancel">取消</button></span></div><label id="merge-delete-label" class="muted small merge-delete" hidden><input type="checkbox" id="merge-delete" checked> 合并成功后删除原总结</label><p id="merge-hint" class="muted small" hidden>勾选同一会话中已完成的两份或多份总结。</p><ul id="summary-history"></ul></div>
           <div id="summary-view"><div class="card muted">选择会话和时间范围后点击“生成话题总结”，或从左侧打开历史总结。</div></div>
         </div>
       </section>

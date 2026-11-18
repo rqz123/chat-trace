@@ -52,6 +52,11 @@ class SummaryRangeRequest(BaseModel):
     range_label: str = ""
 
 
+class MergeSummariesRequest(BaseModel):
+    summary_ids: list[int] = Field(min_length=2, max_length=50)
+    delete_sources: bool = False
+
+
 class AISettingsRequest(BaseModel):
     model_tier: str
 
@@ -293,6 +298,16 @@ def create_app(
             summary_id = summarizer.start(
                 body.conversation_id, body.start_at, body.end_at, body.range_label
             )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return storage.get_topic_summary(summary_id)
+
+    @app.post("/api/summaries/merge")
+    def merge_summaries(body: MergeSummariesRequest):
+        try:
+            summary_id = summarizer.start_merge(body.summary_ids, delete_sources=body.delete_sources)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:

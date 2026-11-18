@@ -237,3 +237,138 @@ def test_summaries_are_kept_and_delete_never_touches_messages(tmp_path):
     remaining = storage.get_topic_summary(second)
     assert remaining["topics"] and len(storage.topic_source_messages(remaining["topics"][0]["id"])) == 2
     assert [s["id"] for s in storage.list_topic_summaries()] == [second]
+
+
+def two_overlapping_summaries(tmp_path):
+    """A covers the first hour (one topic: m0,m1). B covers 9 hours (two
+    windows kept apart: m0,m1 and m2,m3), so B repeats A's topic."""
+    llm = FakeLLM(merge_member_ids=[[0], [1]])
+    times = [BASE, BASE + 60, BASE + 8 * HOUR, BASE + 8 * HOUR + 60]
+    service, storage, cid = make(tmp_path, times, llm)
+    a = service.start(cid, BASE, BASE + HOUR, "A", wait=True)
+    b = service.start(cid, BASE, BASE + 9 * HOUR, "B", wait=True)
+    llm.calls.clear()
+    return service, storage, cid, llm, a, b
+
+
+def test_merge_summaries_dedupes_overlap_and_keeps_originals(tmp_path):
+    service, storage, cid, llm, a, b = two_overlapping_summaries(tmp_path)
+    before = {i: storage.get_topic_summary(i)["topics"] for i in (a, b)}
+    llm.merge_member_ids = [[0, 1]]  # A's topic and B's repeat of it; B's second topic left unplaced
+    merged = storage.get_topic_summary(service.start_merge([b, a], wait=True))
+
+    assert merged["status"] == "success", merged["error_message"]
+    assert [name for name, _ in llm.calls] == ["MergeResult"]
+    payload = llm.calls[0][1]["topics"]
+    assert len(payload) == 3 and all("from_summary_range" in t and "last_message_time" in t for t in payload)
+    assert merged["merged_from"] == [  # ordered by range start, ranges kept
+        {"id": a, "range_start": BASE, "range_end": BASE + HOUR},
+        {"id": b, "range_start": BASE, "range_end": BASE + 9 * HOUR},
+    ]
+    assert (merged["range_start"], merged["range_end"]) == (BASE, BASE + 9 * HOUR)
+    assert merged["range_label"] == "合并 2 份总结" and merged["window_count"] == 0
+    assert merged["message_count"] == 4 and not merged["stale"]
+    assert [t["title"] for t in merged["topics"]] == ["合并[0, 1]", "合并[1]"]  # B's 2nd topic kept as is
+    assert [t["source_count"] for t in merged["topics"]] == [2, 2]  # overlapping m0,m1 counted once
+    assert merged["overview"] == "整体概览"
+    for i in (a, b):
+        summary = storage.get_topic_summary(i)
+        assert summary["topics"] == before[i] and summary["merged_from"] is None
+
+
+def test_merge_summaries_validation(tmp_path):
+    service, storage, cid, llm, a, b = two_overlapping_summaries(tmp_path)
+    with pytest.raises(ValueError):
+        service.start_merge([a, a])
+    with pytest.raises(LookupError):
+        service.start_merge([a, 12345])
+    failed = storage.create_topic_summary(
+        conversation_id=cid, range_start=BASE, range_end=BASE + 1, model="m", prompt_version="p"
+    )
+    with pytest.raises(ValueError, match="已完成"):
+        service.start_merge([a, failed])
+    storage.upsert_conversations([{"username": "other@chatroom", "display_name": "别的群"}])
+    other_cid = next(c["id"] for c in storage.list_conversations() if c["id"] != cid)
+    other = storage.create_topic_summary(
+        conversation_id=other_cid, range_start=BASE, range_end=BASE + 1, model="m",
+        prompt_version="p", status="success",
+    )
+    with pytest.raises(ValueError, match="同一个会话"):
+        service.start_merge([a, other])
+    assert llm.calls == []
+
+
+def test_merge_with_single_topic_skips_model(tmp_path):
+    service, storage, cid, llm, a, b = two_overlapping_summaries(tmp_path)
+    empty = storage.create_topic_summary(
+        conversation_id=cid, range_start=BASE + 10 * HOUR, range_end=BASE + 11 * HOUR,
+        model="m", prompt_version="p", status="success",
+    )
+    merged = storage.get_topic_summary(service.start_merge([a, empty], wait=True))
+    assert merged["status"] == "success" and llm.calls == []
+    assert [t["source_count"] for t in merged["topics"]] == [2]
+    assert (merged["range_start"], merged["range_end"]) == (BASE, BASE + 11 * HOUR)
+
+
+def test_merge_api_flow(tmp_path):
+    settings, storage, cid = seed(tmp_path, [BASE, BASE + 60, BASE + 8 * HOUR])
+    llm = FakeLLM(merge_member_ids=[[0, 1]])
+    service = TopicSummarizer(storage, settings, llm_factory=lambda _ai: llm)
+    a = service.start(cid, BASE, BASE + HOUR, wait=True)
+    b = service.start(cid, BASE + 7 * HOUR, BASE + 9 * HOUR, wait=True)
+    app = create_app(settings, llm_factory=lambda _ai: llm)
+    with TestClient(app, base_url="http://127.0.0.1:18765") as client:
+        assert client.post("/api/summaries/merge", json={"summary_ids": [a]}).status_code == 422
+        assert client.post("/api/summaries/merge", json={"summary_ids": [a, 999]}).status_code == 404
+        created = client.post("/api/summaries/merge", json={"summary_ids": [a, b]}).json()
+        for _ in range(200):
+            summary = client.get(f"/api/summaries/{created['id']}").json()
+            if summary["status"] not in ("queued", "running"):
+                break
+        assert summary["status"] == "success"
+        assert [s["id"] for s in summary["merged_from"]] == [a, b] and len(summary["topics"]) == 1
+        listed = client.get("/api/summaries", params={"conversation_id": cid}).json()
+        assert [s["id"] for s in listed] == [created["id"], b, a]  # originals kept by default
+        again = client.post("/api/summaries/merge", json={"summary_ids": [a, b], "delete_sources": True}).json()
+        for _ in range(200):
+            if client.get(f"/api/summaries/{again['id']}").json()["status"] not in ("queued", "running"):
+                break
+        listed = client.get("/api/summaries", params={"conversation_id": cid}).json()
+        assert [s["id"] for s in listed] == [again["id"], created["id"]]
+
+
+def test_merge_delete_sources_only_after_success(tmp_path):
+    service, storage, cid, llm, a, b = two_overlapping_summaries(tmp_path)
+    with storage.connect() as conn:
+        messages_before = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+
+    llm.fail = True  # failed merge keeps the sources
+    failed = storage.get_topic_summary(service.start_merge([a, b], delete_sources=True, wait=True))
+    assert failed["status"] == "failed"
+    assert storage.get_topic_summary(a) and storage.get_topic_summary(b)
+
+    llm.fail = False
+    llm.merge_member_ids = [[0, 1], [2]]
+    merged = storage.get_topic_summary(service.start_merge([a, b], delete_sources=True, wait=True))
+    assert merged["status"] == "success"
+    assert storage.get_topic_summary(a) is None and storage.get_topic_summary(b) is None
+    # The merged summary keeps its own topics, sources and the source ranges.
+    assert [t["source_count"] for t in merged["topics"]] == [2, 2]
+    assert len(storage.topic_source_messages(merged["topics"][0]["id"])) == 2
+    assert [s["id"] for s in merged["merged_from"]] == [a, b]
+    with storage.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == messages_before
+
+
+def test_old_merged_from_ids_get_ranges_on_startup(tmp_path):
+    service, storage, cid, llm, a, b = two_overlapping_summaries(tmp_path)
+    old = storage.create_topic_summary(
+        conversation_id=cid, range_start=BASE, range_end=BASE + 9 * HOUR, model="m",
+        prompt_version="p", status="success", merged_from=json.dumps([a, b, 4242]),
+    )
+    storage.initialize()
+    assert storage.get_topic_summary(old)["merged_from"] == [
+        {"id": a, "range_start": BASE, "range_end": BASE + HOUR},
+        {"id": b, "range_start": BASE, "range_end": BASE + 9 * HOUR},
+        {"id": 4242},
+    ]

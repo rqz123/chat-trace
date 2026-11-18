@@ -498,6 +498,7 @@ async function loadAISettings() {
     $('#ai-tier').innerHTML = Object.entries(ai.tiers)
       .map(([tier, model]) => `<option value="${tier}" ${tier === ai.model_tier ? 'selected' : ''}>${labels[tier] || tier} · ${escapeHtml(model)}</option>`).join('');
     state.aiConfigured = ai.configured;
+    state.aiModel = ai.model;
     $('#ai-note').innerHTML = ai.configured
       ? `生成时会把所选会话在该时间段内的文字消息发送到 OpenAI（${escapeHtml(ai.model)}，store=false，不保存会话状态）。配置来源：${escapeHtml(ai.source)}。总结由 AI 生成，可展开“查看原文”核对。`
       : '<span class="warn">未配置 OpenAI API key：可设置环境变量 OPENAI_API_KEY，或在数据目录放置 openai_config.json（见 README）。</span>';
@@ -536,6 +537,9 @@ async function refreshSummaryPreview() {
 }
 
 state.historyScope = 'conversation';
+state.mergeMode = false;
+state.mergeSelected = new Set();
+state.summaryNames = new Map();  // id -> range text, for the 合并自 links
 
 // "今天" / "昨天" / "10月5日" for the day a summary was generated.
 function generatedDay(iso) {
@@ -554,24 +558,90 @@ async function loadSummaryHistory(openLatest = false) {
   if (!all && !conversationId) { list.innerHTML = ''; return; }
   try {
     const items = await api(all ? '/api/summaries' : `/api/summaries?conversation_id=${conversationId}`);
+    state.summaryNames = new Map(items.map((item) => [item.id, fmtRange(item.range_start, item.range_end)]));
+    const merging = state.mergeMode && !all;
+    const ids = new Set(items.map((item) => item.id));
+    state.mergeSelected.forEach((id) => { if (!ids.has(id)) state.mergeSelected.delete(id); });
     let lastDay = '';
     list.innerHTML = items.length ? items.map((item) => {
       const day = generatedDay(item.created_at);
       const header = day !== lastDay ? `<li class="day">${day}</li>` : '';
       lastDay = day;
       const generatedAt = new Date(item.created_at).toLocaleString([], {month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'});
+      const selectable = item.status === 'success';
+      const classes = [item.id === state.viewingSummary && !merging ? 'active' : '', merging ? 'selectable' : '', merging && !selectable ? 'disabled' : ''].join(' ');
+      const box = merging ? `<input type="checkbox" ${state.mergeSelected.has(item.id) ? 'checked' : ''} ${selectable ? '' : 'disabled'}>` : '';
       return `${header}
-      <li data-id="${item.id}" class="${item.id === state.viewingSummary ? 'active' : ''}">
-        <strong>${escapeHtml(item.conversation_name)}</strong>
+      <li data-id="${item.id}" class="${classes}">${box}
+        <strong>${escapeHtml(item.conversation_name)}${item.merged_from ? '<span class="tag">合并</span>' : ''}</strong>
         <small>范围：${fmtRange(item.range_start, item.range_end)}</small>
         <small>生成：${generatedAt} · ${summaryStatus[item.status] || item.status} · ${item.topic_count} 个话题${item.stale ? ' · <span class="badge">有新消息</span>' : ''}</small>
       </li>`;
     }).join('') : `<li class="muted">${all ? '还没有任何总结' : '这个会话还没有总结'}</li>`;
-    list.querySelectorAll('li[data-id]').forEach((li) => { li.onclick = () => viewSummary(Number(li.dataset.id)); });
+    list.querySelectorAll('li[data-id]').forEach((li) => {
+      const id = Number(li.dataset.id);
+      li.onclick = (event) => {
+        if (!merging) { viewSummary(id); return; }
+        const box = li.querySelector('input');
+        if (box.disabled) return;
+        if (event.target !== box) box.checked = !box.checked;
+        if (box.checked) state.mergeSelected.add(id); else state.mergeSelected.delete(id);
+        updateMergeBar();
+      };
+    });
+    updateMergeBar();
     if (openLatest && items.length) viewSummary(items[0].id);
     else if (openLatest) $('#summary-view').innerHTML = '<div class="card muted">还没有话题总结。选择会话和时间范围后点击“生成话题总结”。</div>';
   } catch (error) {
     toast(error.message, true);
+  }
+}
+
+function updateMergeBar() {
+  const merging = state.mergeMode && state.historyScope === 'conversation';
+  $('#merge-start').hidden = merging;
+  $('#merge-actions').hidden = !merging;
+  $('#merge-hint').hidden = !merging;
+  $('#merge-delete-label').hidden = !merging;
+  const count = state.mergeSelected.size;
+  $('#merge-go').textContent = `合并所选（${count}）`;
+  $('#merge-go').disabled = count < 2;
+}
+
+function setMergeMode(on) {
+  state.mergeMode = on;
+  state.mergeSelected.clear();
+  if (on && state.historyScope !== 'conversation') {
+    // Merging needs one conversation; switch the list to it.
+    state.historyScope = 'conversation';
+    document.querySelectorAll('#history-scope button').forEach((item) => item.classList.toggle('active', item.dataset.scope === 'conversation'));
+  }
+  loadSummaryHistory();
+}
+
+async function mergeSelectedSummaries() {
+  const ids = [...state.mergeSelected];
+  if (ids.length < 2) return;
+  const ranges = ids.map((id) => state.summaryNames.get(id) || `#${id}`).sort().join('\n· ');
+  const deleteSources = $('#merge-delete').checked;
+  const message = `把这 ${ids.length} 份总结合并成一份新的总结：\n· ${ranges}\n\n`
+    + `会把这几份总结已有的话题内容（不是原始聊天消息）发送到 OpenAI（${state.aiModel || '当前模型'}，store=false），`
+    + '把同一件事的话题合并成一个。'
+    + (deleteSources
+      ? '合并成功后会删除这几份原总结（合并失败或取消则保留）；微信聊天记录和已归档的消息不受影响。'
+      : '原来的总结都会保留。')
+    + '确定合并？';
+  if (!confirm(message)) return;
+  $('#merge-go').disabled = true;
+  try {
+    const summary = await api('/api/summaries/merge', {method: 'POST', body: JSON.stringify({summary_ids: ids, delete_sources: deleteSources})});
+    state.mergeMode = false;
+    state.mergeSelected.clear();
+    await loadSummaryHistory();
+    viewSummary(summary.id);
+  } catch (error) {
+    toast(error.message, true);
+    updateMergeBar();
   }
 }
 
@@ -593,7 +663,8 @@ async function viewSummary(summaryId) {
       state.summaryTimer = setTimeout(() => viewSummary(summaryId), 1500);
     } else if (state.summaryWasRunning === summaryId) {
       state.summaryWasRunning = null;
-      loadSummaryHistory();
+      // A merge may have deleted its sources; redraw the 合并自 links once the list is fresh.
+      loadSummaryHistory().then(() => { if (state.viewingSummary === summaryId) renderSummary(summary); });
       refreshSummaryPreview();
     }
   } catch (error) {
@@ -620,13 +691,20 @@ function renderSummary(summary) {
             <span>${summaryStatus[summary.status] || summary.status}</span>
             ${summary.stale ? '<span class="badge">此范围有新归档的消息，可重新生成</span>' : ''}
           </div>
+          ${summary.merged_from ? `<div class="merged-from"><span>合并自：</span>${summary.merged_from.map((source) => {
+            // Older merges stored bare ids; newer ones keep each source's range.
+            const id = typeof source === 'object' ? source.id : source;
+            const range = typeof source === 'object' ? fmtRange(source.range_start, source.range_end) : state.summaryNames.get(id) || `#${id}`;
+            return state.summaryNames.has(id) ? `<a data-source="${id}">${escapeHtml(range)}</a>` : `<span>${escapeHtml(range)}（原总结已删除）</span>`;
+          }).join('<span>、</span>')}</div>` : ''}
         </div>
         <div class="summary-actions">
           ${running ? '<button class="quiet" id="summary-cancel">取消</button>' : '<button class="quiet" id="summary-rerun">按此范围重新生成</button>'}
           <button class="quiet" id="summary-delete">删除</button>
         </div>
       </div>
-      ${running ? `<div class="progress-line"><span>正在分析第 ${Math.min(summary.done_windows + 1, summary.window_count || 1)} / ${summary.window_count || '?'} 段${summary.cached_windows ? `（${summary.cached_windows} 段复用已有结果）` : ''}</span></div>
+      ${running && summary.merged_from ? '<div class="progress-line"><span>正在合并话题…</span></div><div class="progress-track"><div class="progress-bar indeterminate" style="width:35%"></div></div>' : ''}
+      ${running && !summary.merged_from ? `<div class="progress-line"><span>正在分析第 ${Math.min(summary.done_windows + 1, summary.window_count || 1)} / ${summary.window_count || '?'} 段${summary.cached_windows ? `（${summary.cached_windows} 段复用已有结果）` : ''}</span></div>
         <div class="progress-track"><div class="progress-bar ${summary.window_count ? '' : 'indeterminate'}" style="width:${summary.window_count ? Math.round(summary.done_windows * 100 / summary.window_count) : 35}%"></div></div>` : ''}
       ${summary.status === 'failed' || summary.status === 'interrupted' ? `<p class="bad">${escapeHtml(summary.error_message || '未完成')}</p>` : ''}
       ${summary.overview ? `<p class="overview">${escapeHtml(summary.overview)}</p>` : ''}
@@ -658,6 +736,7 @@ function renderSummary(summary) {
       }
     };
   });
+  view.querySelectorAll('a[data-source]').forEach((link) => { link.onclick = () => viewSummary(Number(link.dataset.source)); });
   const cancel = $('#summary-cancel');
   if (cancel) cancel.onclick = () => api(`/api/summaries/${summary.id}/cancel`, {method: 'POST'}).catch((error) => toast(error.message, true));
   const rerun = $('#summary-rerun');
@@ -895,9 +974,13 @@ $('#summary-conversation').onchange = () => {
   if (state.historyScope === 'conversation') { state.viewingSummary = null; loadSummaryHistory(true); }
 };
 $('#summary-generate').onclick = () => generateSummary();
+$('#merge-start').onclick = () => setMergeMode(true);
+$('#merge-cancel').onclick = () => setMergeMode(false);
+$('#merge-go').onclick = mergeSelectedSummaries;
 document.querySelectorAll('#history-scope button').forEach((button) => {
   button.onclick = () => {
     state.historyScope = button.dataset.scope;
+    if (state.historyScope === 'all') { state.mergeMode = false; state.mergeSelected.clear(); }
     document.querySelectorAll('#history-scope button').forEach((item) => item.classList.toggle('active', item === button));
     loadSummaryHistory();
   };
