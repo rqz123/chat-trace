@@ -350,16 +350,22 @@ async function searchMessages(append = false) {
 }
 
 // The furthest point any successful summary of this conversation covers.
+async function fetchSummaryFrontier(conversationId) {
+  let frontier = null;
+  const summaries = await api(`/api/summaries?conversation_id=${conversationId}&limit=500`);
+  for (const summary of summaries) {
+    if (summary.status !== 'success') continue;
+    if (!frontier || summary.range_end > frontier.end) {
+      frontier = {end: summary.range_end, label: summary.range_label || '自定义', created: summary.created_at};
+    }
+  }
+  return frontier;
+}
+
 async function loadSummaryFrontier(conversationId) {
   state.summaryFrontier = null;
   try {
-    const summaries = await api(`/api/summaries?conversation_id=${conversationId}&limit=500`);
-    for (const summary of summaries) {
-      if (summary.status !== 'success') continue;
-      if (!state.summaryFrontier || summary.range_end > state.summaryFrontier.end) {
-        state.summaryFrontier = {end: summary.range_end, label: summary.range_label || '自定义', created: summary.created_at};
-      }
-    }
+    state.summaryFrontier = await fetchSummaryFrontier(conversationId);
   } catch (error) {
     // The marker is a convenience; browsing works without it.
   }
@@ -485,9 +491,13 @@ function summaryRange() {
     const end = epochEnd($('#summary-end').value);
     return {start, end, label: start && end ? `${$('#summary-start').value} 至 ${$('#summary-end').value}` : ''};
   }
+  const end = Math.floor(Date.now() / 1000);
+  if (state.summaryPreset === 'since') {
+    const frontier = state.summaryCoverage && state.summaryCoverage.frontier;
+    return frontier ? {start: frontier.end + 1, end, label: '上次总结以来'} : {start: 0, end, label: ''};
+  }
   // Presets are rolling windows ending now, so "最近 1 天" is never nearly empty in the morning.
   const days = Number(state.summaryPreset);
-  const end = Math.floor(Date.now() / 1000);
   return {start: end - days * 86400, end, label: days === 7 ? '最近 1 周' : `最近 ${days} 天`};
 }
 
@@ -505,6 +515,54 @@ async function loadAISettings() {
   } catch (error) {
     toast(error.message, true);
   }
+}
+
+function selectSummaryPreset(preset) {
+  state.summaryPreset = preset;
+  document.querySelectorAll('#summary-presets .preset')
+    .forEach((item) => item.classList.toggle('active', item.dataset.days === preset));
+  $('#summary-custom').hidden = preset !== 'custom';
+}
+
+// How far this conversation is already summarized, so the next summary can
+// start where the last one ended instead of repeating covered topics.
+async function refreshSummaryCoverage() {
+  const conversationId = Number($('#summary-conversation').value);
+  const note = $('#summary-coverage');
+  const sinceButton = document.querySelector('#summary-presets [data-days="since"]');
+  state.summaryCoverage = null;
+  sinceButton.hidden = true;
+  note.textContent = '';
+  if (!conversationId) return;
+  let frontier;
+  try {
+    frontier = await fetchSummaryFrontier(conversationId);
+  } catch (error) {
+    return;
+  }
+  if (conversationId !== Number($('#summary-conversation').value)) return;
+  state.summaryCoverage = {conversationId, frontier};
+  if (!frontier) {
+    note.textContent = '这个会话还没有总结过';
+    if (state.summaryPreset === 'since') selectSummaryPreset('7');
+    return;
+  }
+  const now = Math.floor(Date.now() / 1000);
+  let fresh = null;
+  try {
+    const preview = await api('/api/summaries/preview', {
+      method: 'POST', body: JSON.stringify({conversation_id: conversationId, start_at: frontier.end + 1, end_at: now}),
+    });
+    fresh = preview.message_count;
+  } catch (error) {
+    // The count is a hint; the coverage date alone is still useful.
+  }
+  if (conversationId !== Number($('#summary-conversation').value)) return;
+  const until = new Date(frontier.end * 1000).toLocaleString([], {month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'});
+  note.innerHTML = `上次总结到 <strong>${until}</strong>（${ageLabel(frontier.end)}）`
+    + (fresh === null ? '' : fresh ? ` · 之后新增 <strong>${fresh}</strong> 条消息` : ' · 之后没有新消息');
+  sinceButton.hidden = false;
+  if (fresh) selectSummaryPreset('since');
 }
 
 async function refreshSummaryPreview() {
@@ -656,7 +714,7 @@ async function viewSummary(summaryId) {
     const select = $('#summary-conversation');
     if (select.value !== String(summary.conversation_id) && [...select.options].some((o) => o.value === String(summary.conversation_id))) {
       select.value = String(summary.conversation_id);
-      refreshSummaryPreview();
+      refreshSummaryCoverage().then(refreshSummaryPreview);
     }
     renderSummary(summary);
     if (['queued', 'running'].includes(summary.status)) {
@@ -665,7 +723,7 @@ async function viewSummary(summaryId) {
       state.summaryWasRunning = null;
       // A merge may have deleted its sources; redraw the 合并自 links once the list is fresh.
       loadSummaryHistory().then(() => { if (state.viewingSummary === summaryId) renderSummary(summary); });
-      refreshSummaryPreview();
+      refreshSummaryCoverage().then(refreshSummaryPreview);
     }
   } catch (error) {
     toast(error.message, true);
@@ -772,8 +830,9 @@ async function generateSummary(range = summaryRange(), conversationId = Number($
   }
 }
 
-function openSummaryPage() {
+async function openSummaryPage() {
   loadAISettings();
+  await refreshSummaryCoverage();
   refreshSummaryPreview();
   loadSummaryHistory(!state.viewingSummary);
 }
@@ -960,15 +1019,14 @@ $('#browse-seven-days').onclick = () => {
 };
 document.querySelectorAll('#summary-presets .preset').forEach((button) => {
   button.onclick = () => {
-    state.summaryPreset = button.dataset.days;
-    document.querySelectorAll('#summary-presets .preset').forEach((item) => item.classList.toggle('active', item === button));
-    $('#summary-custom').hidden = state.summaryPreset !== 'custom';
+    selectSummaryPreset(button.dataset.days);
     refreshSummaryPreview();
   };
 });
 $('#summary-start').onchange = refreshSummaryPreview;
 $('#summary-end').onchange = refreshSummaryPreview;
-$('#summary-conversation').onchange = () => {
+$('#summary-conversation').onchange = async () => {
+  await refreshSummaryCoverage();
   refreshSummaryPreview();
   // In the all-conversations list the current view stays; the per-conversation list opens its latest.
   if (state.historyScope === 'conversation') { state.viewingSummary = null; loadSummaryHistory(true); }

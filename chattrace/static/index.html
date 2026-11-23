@@ -81,6 +81,7 @@
             <label class="field">会话<select id="summary-conversation"></select></label>
             <div class="field">时间范围
               <div id="summary-presets" class="presets">
+                <button class="preset" data-days="since" hidden>上次总结以来</button>
                 <button class="preset active" data-days="1">最近 1 天</button>
                 <button class="preset" data-days="3">最近 3 天</button>
                 <button class="preset" data-days="7">最近 1 周</button>
@@ -91,6 +92,7 @@
               <div class="custom-range"><input id="summary-start" type="date"><span>至</span><input id="summary-end" type="date"></div>
             </div>
           </div>
+          <p id="summary-coverage" class="muted small"></p>
           <div class="summary-bar">
             <p id="summary-preview" class="muted"></p>
             <div class="summary-actions">
