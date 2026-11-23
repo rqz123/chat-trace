@@ -139,6 +139,11 @@ def seal_key_file(path: str | os.PathLike) -> bool:
 
 
 def _weixin_processes() -> list[psutil.Process]:
+    # process_iter() reuses cached Process objects by PID. In a long-running
+    # service a restarted WeChat can get PIDs of earlier processes, and the
+    # stale objects then report the wrong parent (or raise), so helpers are
+    # missed and a logged-in WeChat looks logged out.
+    psutil.process_iter.cache_clear()
     processes = []
     for process in psutil.process_iter(["pid", "name", "exe"]):
         try:

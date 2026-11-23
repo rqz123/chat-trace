@@ -142,3 +142,12 @@ def test_login_state_from_weixin_process_tree(monkeypatch):
     # A restarted WeChat at the login window has simply not logged in.
     assert adapter.login_state([_Proc(20, 1)]) == (False, False)
     assert adapter.login_state(login_window) == (False, False)
+
+
+def test_weixin_processes_ignore_stale_process_cache(monkeypatch):
+    import chattrace.wechat_adapter as adapter
+
+    calls = []
+    monkeypatch.setattr(adapter.psutil.process_iter, "cache_clear", lambda: calls.append("clear"))
+    adapter._weixin_processes()
+    assert calls == ["clear"]
