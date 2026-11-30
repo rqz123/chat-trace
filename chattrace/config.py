@@ -29,7 +29,7 @@ class Settings:
     def load(cls) -> "Settings":
         default_root = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ChatTrace"
         data_dir = Path(os.environ.get("CHATTRACE_DATA_DIR", default_root)).resolve()
-        versions = os.environ.get("CHATTRACE_COMPATIBLE_VERSIONS", "4.1.15.13")
+        versions = os.environ.get("CHATTRACE_COMPATIBLE_VERSIONS", "4.1.15.13,4.2.1.11")
         compatible = frozenset(v.strip() for v in versions.split(",") if v.strip())
         return cls(
             data_dir=data_dir,
